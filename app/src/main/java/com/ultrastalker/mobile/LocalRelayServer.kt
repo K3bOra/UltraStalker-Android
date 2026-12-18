@@ -1,0 +1,506 @@
+package com.ultrastalker.mobile
+
+import android.content.Context
+import android.util.Base64
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import okhttp3.Dispatcher
+import java.net.Socket
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+class LocalRelayServer(
+    private val context: Context,
+    private val subtitleEngine: SubtitleEngine
+) {
+    private var serverSocket: ServerSocket? = null
+    private val acceptExec = Executors.newSingleThreadExecutor()
+    private val pool = Executors.newFixedThreadPool(12)
+    @Volatile
+    private var running = false
+
+    val port: Int
+        get() = serverSocket?.localPort ?: 0
+
+    val baseUrl: String
+        get() = "http://127.0.0.1:$port"
+
+    private val tickets = ConcurrentHashMap<String, JSONObject>()
+
+    private val okHttp = OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply { maxRequests = 16; maxRequestsPerHost = 6 })
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    fun start(): Int {
+        if (running && serverSocket != null) return port
+        val ss = try {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 18745), 64)
+            }
+        } catch (_: Exception) {
+            ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+        }
+        serverSocket = ss
+        running = true
+        acceptExec.execute {
+            while (running && !ss.isClosed) {
+                try {
+                    val client = ss.accept()
+                    client.soTimeout = 45_000
+                    pool.execute { try { handleClient(client) } catch (_: Exception) {} }
+                } catch (_: Exception) {
+                    if (!running) break
+                }
+            }
+        }
+        return ss.localPort
+    }
+
+    fun stop() {
+        running = false
+        try { serverSocket?.close() } catch (_: Exception) {}
+        acceptExec.shutdownNow()
+        pool.shutdownNow()
+    }
+
+    private fun handleClient(socket: Socket) {
+        socket.use { s ->
+            val input = BufferedInputStream(s.getInputStream(), 16 * 1024)
+            val output = s.getOutputStream()
+
+            val requestLine = readLine(input) ?: return
+            val parts = requestLine.split(" ")
+            if (parts.size < 2) return
+            val method = parts[0].uppercase()
+            val rawTarget = parts[1]
+
+            val reqHeaders = HashMap<String, String>()
+            while (true) {
+                val line = readLine(input) ?: break
+                if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    val k = line.substring(0, idx).trim().lowercase()
+                    val v = line.substring(idx + 1).trim()
+                    reqHeaders[k] = v
+                }
+            }
+
+            if (method == "OPTIONS") {
+                sendSimple(output, 204, "No Content", "text/plain", ByteArray(0))
+                return
+            }
+
+            val contentLength = reqHeaders["content-length"]?.toIntOrNull() ?: 0
+            val bodyBytes = if (contentLength > 0 && contentLength < 8 * 1024 * 1024) {
+                readExact(input, contentLength)
+            } else {
+                ByteArray(0)
+            }
+
+            val qIdx = rawTarget.indexOf('?')
+            val path = if (qIdx >= 0) rawTarget.substring(0, qIdx) else rawTarget
+            val queryStr = if (qIdx >= 0) rawTarget.substring(qIdx + 1) else ""
+            val query = parseQuery(queryStr)
+
+            try {
+                when {
+                    path == "/p" -> handleProxy(output, query, reqHeaders)
+                    path == "/ticket" && method == "POST" -> handleMintTicket(output, bodyBytes)
+                    path.startsWith("/s/") -> handleStreamTicket(output, path, reqHeaders)
+                    path == "/__api/subtitles/search" -> handleSubSearch(output, query)
+                    path == "/__api/subtitles/download" && method == "POST" -> handleSubDownload(output, bodyBytes)
+                    path == "/__api/subtitles/vtt" -> handleSubVtt(output, query)
+                    path == "/__api/downloads/list" -> handleDownloadsList(output)
+                    path == "/__api/downloads/start" && method == "POST" -> handleDownloadsStart(output, bodyBytes)
+                    path == "/__api/downloads/pause" && method == "POST" -> handleDownloadsAction(output, bodyBytes, "pause")
+                    path == "/__api/downloads/resume" && method == "POST" -> handleDownloadsAction(output, bodyBytes, "resume")
+                    path == "/__api/downloads/delete" && method == "POST" -> handleDownloadsAction(output, bodyBytes, "delete")
+                    else -> handleStaticAsset(output, path)
+                }
+            } catch (e: Exception) {
+                val errJson = JSONObject().put("ok", false).put("error", e.message ?: "server_error").toString()
+                sendSimple(output, 502, "Bad Gateway", "application/json; charset=utf-8", errJson.toByteArray(Charsets.UTF_8))
+            }
+        }
+    }
+
+    private fun handleProxy(output: OutputStream, query: Map<String, String>, reqHeaders: Map<String, String>) {
+        val targetUrl = query["u"].orEmpty()
+        if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+            val err = JSONObject().put("error", "invalid_url").toString()
+            sendSimple(output, 400, "Bad Request", "application/json", err.toByteArray())
+            return
+        }
+
+        val customHeaders = decodeBase64Headers(query["h"])
+        streamRemoteUrl(output, targetUrl, customHeaders, reqHeaders["range"])
+    }
+
+    private fun handleMintTicket(output: OutputStream, bodyBytes: ByteArray) {
+        val data = JSONObject(String(bodyBytes, Charsets.UTF_8))
+        val id = UUID.randomUUID().toString().replace("-", "").take(16)
+        tickets[id] = data
+        val ext = data.optString("ext", "ts").replace(Regex("[^a-zA-Z0-9]"), "").ifBlank { "ts" }
+        val resp = JSONObject().put("url", "$baseUrl/s/$id.$ext")
+        sendSimple(output, 200, "OK", "application/json; charset=utf-8", resp.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private fun handleStreamTicket(output: OutputStream, path: String, reqHeaders: Map<String, String>) {
+        val filePart = path.removePrefix("/s/")
+        val id = filePart.substringBefore('.')
+        val ticket = tickets[id]
+        if (ticket == null) {
+            sendSimple(output, 404, "Not Found", "text/plain", "Ticket expired".toByteArray())
+            return
+        }
+
+        val mode = ticket.optString("mode", "direct")
+        if (mode == "direct") {
+            val url = ticket.optString("u")
+            val hdrs = jsonToMap(ticket.optJSONObject("h"))
+            streamRemoteUrl(output, url, hdrs, reqHeaders["range"])
+            return
+        }
+
+        // Stalker dynamic create_link resolution
+        val endpoint = ticket.optString("endpoint")
+        val hdrs = jsonToMap(ticket.optJSONObject("headers")).toMutableMap()
+        val streamHeaders = jsonToMap(ticket.optJSONObject("streamHeaders"))
+        val createParams = jsonToMap(ticket.optJSONObject("create"))
+        var resolvedUrl = callStalkerCreateLink(endpoint, createParams, hdrs)
+
+        if (resolvedUrl.isBlank()) {
+            // Try handshake + profile refresh once
+            val newToken = refreshStalkerToken(endpoint, ticket, hdrs)
+            if (newToken.isNotBlank()) {
+                hdrs["Authorization"] = "Bearer $newToken"
+                resolvedUrl = callStalkerCreateLink(endpoint, createParams, hdrs)
+            }
+        }
+
+        if (resolvedUrl.isBlank()) {
+            resolvedUrl = ticket.optString("fallback")
+        }
+
+        if (resolvedUrl.isBlank()) {
+            sendSimple(output, 502, "Bad Gateway", "text/plain", "Could not resolve Stalker stream".toByteArray())
+            return
+        }
+
+        streamRemoteUrl(output, resolvedUrl, streamHeaders, reqHeaders["range"])
+    }
+
+    private fun callStalkerCreateLink(endpoint: String, params: Map<String, String>, headers: Map<String, String>): String {
+        return try {
+            val url = appendQuery(endpoint, params)
+            val rb = Request.Builder().url(url).get()
+            headers.forEach { (k, v) -> if (v.isNotBlank()) rb.header(k, v) }
+            okHttp.newCall(rb.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return ""
+                val text = resp.body?.string().orEmpty().trim()
+                val json = JSONObject(text)
+                val js = json.optJSONObject("js")
+                val rawCmd = js?.optString("cmd", "") ?: json.optString("cmd", "")
+                cleanStalkerCmd(rawCmd)
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun refreshStalkerToken(endpoint: String, ticket: JSONObject, headers: MutableMap<String, String>): String {
+        return try {
+            val hsParams = jsonToMap(ticket.optJSONObject("handshake"))
+            val hsUrl = appendQuery(endpoint, hsParams)
+            val rb = Request.Builder().url(hsUrl).get()
+            headers.forEach { (k, v) -> if (!k.equals("Authorization", true) && v.isNotBlank()) rb.header(k, v) }
+            val token = okHttp.newCall(rb.build()).execute().use { resp ->
+                val json = JSONObject(resp.body?.string().orEmpty())
+                json.optJSONObject("js")?.optString("token", "").orEmpty()
+            }
+            if (token.isNotBlank()) {
+                headers["Authorization"] = "Bearer $token"
+                val profParams = jsonToMap(ticket.optJSONObject("profile"))
+                if (profParams.isNotEmpty()) {
+                    val prb = Request.Builder().url(appendQuery(endpoint, profParams)).get()
+                    headers.forEach { (k, v) -> if (v.isNotBlank()) prb.header(k, v) }
+                    okHttp.newCall(prb.build()).execute().close()
+                }
+            }
+            token
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun cleanStalkerCmd(raw: String): String {
+        var s = raw.trim()
+        s = s.replace(Regex("^(ffmpeg|ffrt\\d*|auto|solution)\\s+", RegexOption.IGNORE_CASE), "").trim()
+        val httpIdx = s.indexOf("http://").let { if (it >= 0) it else s.indexOf("https://") }
+        if (httpIdx > 0) s = s.substring(httpIdx)
+        return s.substringBefore(' ').trim()
+    }
+
+    private fun streamRemoteUrl(
+        output: OutputStream,
+        targetUrl: String,
+        customHeaders: Map<String, String>,
+        rangeHeader: String?
+    ) {
+        val rb = Request.Builder().url(targetUrl).get()
+        customHeaders.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank()) {
+                try { rb.header(k, v) } catch (_: Exception) {}
+            }
+        }
+        if (!rangeHeader.isNullOrBlank()) {
+            rb.header("Range", rangeHeader)
+        }
+
+        okHttp.newCall(rb.build()).execute().use { resp ->
+            val code = resp.code
+            val msg = resp.message.ifBlank { "OK" }
+            val ct = resp.header("Content-Type") ?: "application/octet-stream"
+            val cl = resp.header("Content-Length")
+            val cr = resp.header("Content-Range")
+            val ar = resp.header("Accept-Ranges")
+
+            val hdr = StringBuilder()
+            hdr.append("HTTP/1.1 $code $msg\r\n")
+            hdr.append("Content-Type: $ct\r\n")
+            hdr.append("Access-Control-Allow-Origin: *\r\n")
+            hdr.append("Access-Control-Allow-Headers: *\r\n")
+            if (!cl.isNullOrBlank()) hdr.append("Content-Length: $cl\r\n")
+            if (!cr.isNullOrBlank()) hdr.append("Content-Range: $cr\r\n")
+            if (!ar.isNullOrBlank()) hdr.append("Accept-Ranges: $ar\r\n")
+            hdr.append("Connection: close\r\n\r\n")
+            output.write(hdr.toString().toByteArray(Charsets.ISO_8859_1))
+
+            val body = resp.body?.byteStream() ?: return
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val n = body.read(buf)
+                if (n <= 0) break
+                output.write(buf, 0, n)
+            }
+            output.flush()
+        }
+    }
+
+    private fun handleSubSearch(output: OutputStream, query: Map<String, String>) {
+        val q = query["q"].orEmpty().ifBlank { query["title"].orEmpty() }
+        val lang = query["lang"].orEmpty().ifBlank { query["languages"].orEmpty() }.ifBlank { "AR,EN" }
+        val season = query["season"]?.toIntOrNull() ?: 0
+        val episode = query["episode"]?.toIntOrNull() ?: 0
+        val (results, errors) = subtitleEngine.searchAll(q, lang, season, episode)
+        val arr = JSONArray()
+        results.forEach { r ->
+            arr.put(JSONObject().apply {
+                put("id", r.id)
+                put("provider", r.provider)
+                put("title", r.title)
+                put("lang", r.language)
+                put("release", r.releaseName)
+                put("url", r.downloadUrl)
+            })
+        }
+        val out = JSONObject().apply {
+            put("ok", results.isNotEmpty())
+            put("results", arr)
+            put("errors", JSONArray(errors))
+            put("hasKey", subtitleEngine.getSubdlKey().isNotBlank() || subtitleEngine.getSubsourceKey().isNotBlank())
+        }
+        sendSimple(output, 200, "OK", "application/json; charset=utf-8", out.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private fun handleSubDownload(output: OutputStream, bodyBytes: ByteArray) {
+        val body = JSONObject(String(bodyBytes, Charsets.UTF_8))
+        val url = body.optString("url")
+        val provider = body.optString("provider", "SubDL")
+        val title = body.optString("title", "sub_${System.currentTimeMillis()}")
+        val srtFile = subtitleEngine.downloadSubtitleToSrt(url, provider, title)
+        val out = JSONObject().apply {
+            put("ok", true)
+            put("file", srtFile.name)
+            put("path", srtFile.absolutePath)
+            put("vttUrl", "/__api/subtitles/vtt?file=${URLEncoder.encode(srtFile.name, "UTF-8")}")
+        }
+        sendSimple(output, 200, "OK", "application/json; charset=utf-8", out.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private fun handleSubVtt(output: OutputStream, query: Map<String, String>) {
+        val name = File(query["file"].orEmpty()).name
+        val f = File(subtitleEngine.subtitlesDir, name)
+        if (!f.exists()) {
+            sendSimple(output, 404, "Not Found", "text/plain", "Subtitle not found".toByteArray())
+            return
+        }
+        val vtt = subtitleEngine.srtToVtt(f.readText(Charsets.UTF_8))
+        sendSimple(output, 200, "OK", "text/vtt; charset=utf-8", vtt.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun handleDownloadsList(output: OutputStream) {
+        val out = JSONObject().put("ok", true).put("items", DownloadStore.toJsonArray(context))
+        sendSimple(output, 200, "OK", "application/json; charset=utf-8", out.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private fun handleDownloadsStart(output: OutputStream, bodyBytes: ByteArray) {
+        val body = JSONObject(String(bodyBytes, Charsets.UTF_8))
+        val id = body.optString("id").ifBlank { UUID.randomUUID().toString() }
+        val title = body.optString("title", "Video")
+        val url = body.optString("url")
+        val poster = body.optString("poster", "")
+        val mediaType = body.optString("mediaType", "vod")
+        DownloadService.enqueueDownload(context, id, title, url, poster, mediaType)
+        val out = JSONObject().put("ok", true).put("id", id)
+        sendSimple(output, 200, "OK", "application/json; charset=utf-8", out.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private fun handleDownloadsAction(output: OutputStream, bodyBytes: ByteArray, action: String) {
+        val body = JSONObject(String(bodyBytes, Charsets.UTF_8))
+        val id = body.optString("id")
+        when (action) {
+            "pause" -> DownloadService.pauseDownload(context, id)
+            "resume" -> DownloadService.resumeDownload(context, id)
+            "delete" -> DownloadService.deleteDownload(context, id)
+        }
+        sendSimple(output, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true}".toByteArray())
+    }
+
+    private fun handleStaticAsset(output: OutputStream, rawPath: String) {
+        var rel = rawPath.removePrefix("/")
+        if (rel.isBlank()) rel = "index.html"
+        // Prevent path traversal
+        if (rel.contains("..")) {
+            sendSimple(output, 403, "Forbidden", "text/plain", "Forbidden".toByteArray())
+            return
+        }
+        try {
+            val bytes = context.assets.open("web/$rel").use { it.readBytes() }
+            sendSimple(output, 200, "OK", guessMime(rel), bytes)
+        } catch (_: Exception) {
+            sendSimple(output, 404, "Not Found", "text/plain", "Not found: $rel".toByteArray())
+        }
+    }
+
+    private fun sendSimple(output: OutputStream, code: Int, reason: String, contentType: String, body: ByteArray) {
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 $code $reason\r\n")
+        sb.append("Content-Type: $contentType\r\n")
+        sb.append("Content-Length: ${body.size}\r\n")
+        sb.append("Access-Control-Allow-Origin: *\r\n")
+        sb.append("Cache-Control: no-store\r\n")
+        sb.append("Connection: close\r\n\r\n")
+        output.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+        if (body.isNotEmpty()) output.write(body)
+        output.flush()
+    }
+
+    private fun guessMime(path: String): String = when {
+        path.endsWith(".html") -> "text/html; charset=utf-8"
+        path.endsWith(".js") -> "application/javascript; charset=utf-8"
+        path.endsWith(".css") -> "text/css; charset=utf-8"
+        path.endsWith(".json") || path.endsWith(".webmanifest") -> "application/json; charset=utf-8"
+        path.endsWith(".png") -> "image/png"
+        path.endsWith(".jpg") || path.endsWith(".jpeg") -> "image/jpeg"
+        path.endsWith(".svg") -> "image/svg+xml"
+        path.endsWith(".webp") -> "image/webp"
+        path.endsWith(".woff2") -> "font/woff2"
+        path.endsWith(".woff") -> "font/woff"
+        path.endsWith(".ttf") -> "font/ttf"
+        path.endsWith(".ico") -> "image/x-icon"
+        else -> "application/octet-stream"
+    }
+
+    private fun readLine(input: BufferedInputStream): String? {
+        val baos = ByteArrayOutputStream()
+        var prev = -1
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (baos.size() == 0) null else baos.toString("ISO-8859-1")
+            }
+            if (b == '\n'.code) {
+                val arr = baos.toByteArray()
+                val len = if (prev == '\r'.code && arr.isNotEmpty()) arr.size - 1 else arr.size
+                return String(arr, 0, len, Charsets.ISO_8859_1)
+            }
+            baos.write(b)
+            prev = b
+        }
+    }
+
+    private fun readExact(input: BufferedInputStream, length: Int): ByteArray {
+        val out = ByteArray(length)
+        var off = 0
+        while (off < length) {
+            val n = input.read(out, off, length - off)
+            if (n <= 0) break
+            off += n
+        }
+        return out
+    }
+
+    private fun parseQuery(qs: String): Map<String, String> {
+        if (qs.isBlank()) return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        qs.split("&").forEach { pair ->
+            if (pair.isBlank()) return@forEach
+            val eq = pair.indexOf('=')
+            val k = if (eq >= 0) URLDecoder.decode(pair.substring(0, eq), "UTF-8") else URLDecoder.decode(pair, "UTF-8")
+            val v = if (eq >= 0) URLDecoder.decode(pair.substring(eq + 1), "UTF-8") else ""
+            map[k] = v
+        }
+        return map
+    }
+
+    private fun decodeBase64Headers(b64: String?): Map<String, String> {
+        if (b64.isNullOrBlank()) return emptyMap()
+        return try {
+            val raw = Base64.decode(b64, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+            jsonToMap(JSONObject(String(raw, Charsets.UTF_8)))
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun jsonToMap(obj: JSONObject?): Map<String, String> {
+        if (obj == null) return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            map[k] = obj.optString(k, "")
+        }
+        return map
+    }
+
+    private fun appendQuery(base: String, params: Map<String, String>): String {
+        if (params.isEmpty()) return base
+        val sep = if (base.contains('?')) "&" else "?"
+        val qs = params.entries.joinToString("&") { (k, v) ->
+            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+        }
+        return "$base$sep$qs"
+    }
+}
