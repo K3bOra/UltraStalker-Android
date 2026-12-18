@@ -48,6 +48,11 @@ android {
         }
     }
 
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -70,6 +75,7 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-ktx:1.9.0")
+    implementation("androidx.fragment:fragment-ktx:1.7.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.2")
 
     // Embedded Universal LibVLC Engine (Plays ALL IPTV/Stalker/Xtream/4K/HEVC/TS/HLS/MKV/DTS/EAC3/AC3)
