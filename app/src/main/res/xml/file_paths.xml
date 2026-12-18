@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="subtitles" path="subtitles/" />
+    <files-path name="downloads" path="downloads/" />
+    <external-files-path name="ext_downloads" path="downloads/" />
+    <cache-path name="cache" path="." />
+</paths>
